@@ -1,0 +1,33 @@
+name: eazyface-extractor
+
+volumes:
+  eazyface_extractor_models:
+
+services:
+  eazyface-extractor:
+    container_name: eazyface-extractor
+    image: bitengine/eazyface-extractor:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
+    environment:
+      FACE_EXTRACTOR_API_KEY: "${FACE_EXTRACTOR_API_KEY:-P@ssw0rd@1}"
+      EXTRACTOR_HOST: "0.0.0.0"
+      EXTRACTOR_PORT: "80"
+      EXTRACTOR_CTX_ID: "${EXTRACTOR_CTX_ID:--1}"
+      EXTRACTOR_MAX_UPLOAD_BYTES: "${EXTRACTOR_MAX_UPLOAD_BYTES:-20971520}"
+      EXTRACTOR_MAX_PIXELS: "${EXTRACTOR_MAX_PIXELS:-40000000}"
+      EXTRACTOR_MAX_FACES: "${EXTRACTOR_MAX_FACES:-100}"
+    volumes:
+      - eazyface_extractor_models:/home/app/.insightface
+    ports:
+      - "${EXTRACTOR_HOST_PORT:-8133}:80"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('EXTRACTOR_PORT', '80') + '/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s

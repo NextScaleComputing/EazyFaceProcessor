@@ -1,0 +1,2 @@
+"""EazyFaceExtractor microservice package."""
+

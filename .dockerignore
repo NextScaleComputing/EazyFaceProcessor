@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements.txt
+!__init__.py
+!app.py
+!image_processor.py
+!main.py
+!schemas.py
+
