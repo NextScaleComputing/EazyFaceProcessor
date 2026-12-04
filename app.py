@@ -1,61 +1,112 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
-import os
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
 
-from .image_processor import ImageProcessor, InvalidImage, ProcessingLimit
-from .schemas import HealthResult, ProcessingResult, ReadinessResult
+try:
+    from .config import ProcessorConfig
+    from .image_processor import (
+        ExtractOptions,
+        FeatureUnavailable,
+        ImageProcessor,
+        InvalidImage,
+        ProcessingLimit,
+    )
+    from .observability import MetricsRegistry, RateLimiter, configure_logging
+    from .schemas import (
+        BatchProcessingResult,
+        CompareResult,
+        EmbeddingCompareRequest,
+        EmbeddingCompareResult,
+        HealthResult,
+        LivenessCheckResult,
+        ProcessingResult,
+        ReadinessResult,
+        RedactResult,
+    )
+except ImportError:
+    from config import ProcessorConfig
+    from image_processor import (
+        ExtractOptions,
+        FeatureUnavailable,
+        ImageProcessor,
+        InvalidImage,
+        ProcessingLimit,
+    )
+    from observability import MetricsRegistry, RateLimiter, configure_logging
+    from schemas import (
+        BatchProcessingResult,
+        CompareResult,
+        EmbeddingCompareRequest,
+        EmbeddingCompareResult,
+        HealthResult,
+        LivenessCheckResult,
+        ProcessingResult,
+        ReadinessResult,
+        RedactResult,
+    )
 
 log = logging.getLogger(__name__)
 
 EXTRACT_PATH = "/api/v1/image/faces/extract"
+BATCH_EXTRACT_PATH = "/api/v1/image/faces/extract/batch"
+COMPARE_PATH = "/api/v1/image/faces/compare"
+COMPARE_EMBEDDINGS_PATH = "/api/v1/image/faces/compare/embeddings"
+REDACT_PATH = "/api/v1/image/faces/redact"
+LIVENESS_PATH = "/api/v1/image/faces/liveness"
+METRICS_PATH = "/metrics"
+
+_PROTECTED_PREFIX = "/api/v1/"
 _MULTIPART_OVERHEAD_BYTES = 65_536
 
 
-def _resolve_upload_limit(max_upload_bytes: int | None) -> int:
-    limit = (
-        max_upload_bytes
-        if max_upload_bytes is not None
-        else int(os.getenv("EXTRACTOR_MAX_UPLOAD_BYTES") or os.getenv("PROCESSOR_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+def _load_default_processor(cfg: ProcessorConfig) -> ImageProcessor:
+    return ImageProcessor.load(
+        ctx_id=cfg.ctx_id,
+        model_pack=cfg.model_pack,
+        det_size=cfg.det_size,
+        enabled_modules=cfg.enabled_modules,
+        ort_threads=cfg.ort_threads,
+        max_pixels=cfg.max_pixels,
+        max_faces=cfg.max_faces,
+        liveness_model_path=cfg.liveness_model_path,
+        liveness_threshold=cfg.liveness_threshold,
     )
-    if limit <= 0:
-        raise ValueError("Upload limit must be positive.")
-    return limit
 
 
-def _resolve_api_key(api_key: str | None) -> str:
-    if api_key is not None:
-        return api_key
-    return os.getenv("FACE_EXTRACTOR_API_KEY") or os.getenv("PROCESSOR_API_KEY", "")
-
-
-def _load_default_processor() -> ImageProcessor:
-    max_pixels = int(os.getenv("EXTRACTOR_MAX_PIXELS") or os.getenv("PROCESSOR_MAX_PIXELS", "40000000"))
-    max_faces = int(os.getenv("EXTRACTOR_MAX_FACES") or os.getenv("PROCESSOR_MAX_FACES", "100"))
-    if max_pixels <= 0 or max_faces <= 0:
-        raise ValueError("Pixel and face limits must be positive.")
-    ctx_id = int(os.getenv("EXTRACTOR_CTX_ID") or os.getenv("PROCESSOR_CTX_ID", "-1"))
-    return ImageProcessor.load(ctx_id=ctx_id, max_pixels=max_pixels, max_faces=max_faces)
-
-
-def _validate_request(request: Request, secret: str, upload_limit: int) -> JSONResponse | None:
-    if request.url.path != EXTRACT_PATH:
+def _match_api_key(supplied: str, api_keys: dict[str, str]) -> str | None:
+    if not supplied:
         return None
-    supplied_key = request.headers.get("X-API-Key", "")
-    if secret and not hmac.compare_digest(supplied_key.encode(), secret.encode()):
-        return JSONResponse(status_code=401, content={"detail": "Invalid API key."})
-    return _validate_content_length(request.headers.get("content-length"), upload_limit)
+    supplied_bytes = supplied.encode("utf-8")
+    for key_id, secret in api_keys.items():
+        if hmac.compare_digest(supplied_bytes, secret.encode("utf-8")):
+            return key_id
+    return None
 
 
-def _validate_content_length(length: str | None, upload_limit: int) -> JSONResponse | None:
-    if length is None:
+def _max_content_length_for_path(path: str, cfg: ProcessorConfig) -> int | None:
+    if path in {EXTRACT_PATH, REDACT_PATH, LIVENESS_PATH}:
+        return cfg.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
+    if path == COMPARE_PATH:
+        return (cfg.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES) * 2
+    if path == BATCH_EXTRACT_PATH:
+        return (cfg.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES) * cfg.max_batch_size
+    return None
+
+
+def _validate_content_length(length: str | None, max_bytes: int | None) -> JSONResponse | None:
+    if length is None or max_bytes is None:
         return None
     try:
         size = int(length)
@@ -63,7 +114,7 @@ def _validate_content_length(length: str | None, upload_limit: int) -> JSONRespo
         return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length."})
     if size < 0:
         return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length."})
-    if size > upload_limit + _MULTIPART_OVERHEAD_BYTES:
+    if size > max_bytes:
         return JSONResponse(status_code=413, content={"detail": "Upload exceeds the size limit."})
     return None
 
@@ -77,39 +128,193 @@ def _read_upload_bytes(image: UploadFile, upload_limit: int) -> bytes:
     return data
 
 
-def create_app(processor=None, *, max_upload_bytes: int | None = None, api_key: str | None = None) -> FastAPI:
-    upload_limit = _resolve_upload_limit(max_upload_bytes)
-    secret = _resolve_api_key(api_key)
+class _ConcurrencyGate:
+    """Non-blocking concurrency gate returning immediate 503 backpressure when saturated."""
+
+    def __init__(self, max_concurrency: int) -> None:
+        self.max_concurrency = max_concurrency
+        self._lock = threading.Lock()
+        self._active = 0
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._active >= self.max_concurrency:
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+
+
+def create_app(
+    processor=None,
+    *,
+    config: ProcessorConfig | None = None,
+    max_upload_bytes: int | None = None,
+    api_key: str | None = None,
+    api_keys: dict[str, str] | None = None,
+    max_concurrency: int | None = None,
+    request_timeout_seconds: float | None = None,
+    max_batch_size: int | None = None,
+    rate_limit_rpm: int | None = None,
+) -> FastAPI:
+    cfg = (
+        config
+        if config is not None
+        else ProcessorConfig.from_env(
+            max_upload_bytes=max_upload_bytes,
+            api_key=api_key,
+            api_keys=api_keys,
+            max_concurrency=max_concurrency,
+            request_timeout_seconds=request_timeout_seconds,
+            max_batch_size=max_batch_size,
+            rate_limit_rpm=rate_limit_rpm,
+        )
+    )
+    configure_logging(json_enabled=cfg.log_json)
+
+    metrics = MetricsRegistry()
+    rate_limiter = RateLimiter(cfg.rate_limit_rpm)
+    gate = _ConcurrencyGate(cfg.max_concurrency)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        application.state.processor = processor if processor is not None else _load_default_processor()
+        application.state.processor = (
+            processor if processor is not None else _load_default_processor(cfg)
+        )
+        application.state.executor = ThreadPoolExecutor(
+            max_workers=cfg.max_concurrency,
+            thread_name_prefix="face-worker",
+        )
         try:
             yield
         finally:
+            application.state.executor.shutdown(wait=False)
             application.state.processor = None
 
     application = FastAPI(
-        title="EazyFaceExtractor",
-        version="1.0.0",
+        title="FaceProcessor",
+        version="2.0.0",
         lifespan=lifespan,
         description=(
-            "Stateless microservice for detecting faces in an uploaded image and returning "
-            "bounding boxes, aligned face crops, annotated image, and 512-dimensional ArcFace embeddings. "
-            "Images are processed in memory and never persisted."
+            "Commercial-grade stateless microservice for face detection, alignment, "
+            "512-dimensional ArcFace embeddings, Face Quality Assessment (FQA), "
+            "1:1 & 1:N verification, batch extraction, privacy redaction, and optional "
+            "attributes & passive liveness detection. Images are processed in memory and never persisted."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
         openapi_url="/openapi.json",
     )
+    application.state.config = cfg
+    application.state.metrics = metrics
 
-    api_key_header = APIKeyHeader(name="X-API-Key", scheme_name="ExtractorApiKey", auto_error=False)
-    protected = [Depends(api_key_header)] if secret else []
+    api_key_header = APIKeyHeader(name="X-API-Key", scheme_name="ProcessorApiKey", auto_error=False)
+    protected = [Depends(api_key_header)] if cfg.api_keys else []
+
+    async def _run_bounded(request: Request, correlation_id: str, fn, *args, **kwargs):
+        if not gate.try_acquire():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "server_busy",
+                    "message": "Server is at maximum concurrency capacity. Please retry shortly.",
+                    "requestId": correlation_id,
+                },
+                headers={"Retry-After": "1"},
+            )
+        metrics.inflight_requests.inc()
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(request.app.state.executor, lambda: fn(*args, **kwargs)),
+                timeout=cfg.request_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "code": "request_timeout",
+                    "message": "Processing exceeded the configured request timeout.",
+                    "requestId": correlation_id,
+                },
+            ) from exc
+        finally:
+            metrics.inflight_requests.dec()
+            gate.release()
 
     @application.middleware("http")
-    async def check_request(request: Request, call_next):
-        rejection = _validate_request(request, secret, upload_limit)
-        return rejection if rejection is not None else await call_next(request)
+    async def request_guard_and_observability(request: Request, call_next):
+        started = time.perf_counter()
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = request_id
+        request.state.client_key_id = "anonymous"
+        path = request.url.path
+
+        if path.startswith(_PROTECTED_PREFIX):
+            if cfg.api_keys:
+                matched_id = _match_api_key(request.headers.get("X-API-Key", ""), cfg.api_keys)
+                if matched_id is None:
+                    response = JSONResponse(
+                        status_code=401, content={"detail": "Invalid API key."}
+                    )
+                    response.headers["X-Request-ID"] = request_id
+                    metrics.requests_total.labels(endpoint=path, status="401").inc()
+                    return response
+                request.state.client_key_id = matched_id
+
+            if rate_limiter.enabled:
+                client_bucket = (
+                    request.state.client_key_id
+                    if request.state.client_key_id != "anonymous"
+                    else (request.client.host if request.client else "anonymous")
+                )
+                allowed, retry_after = rate_limiter.allow(client_bucket)
+                if not allowed:
+                    metrics.rate_limited_total.labels(client=client_bucket).inc()
+                    metrics.requests_total.labels(endpoint=path, status="429").inc()
+                    response = JSONResponse(
+                        status_code=429,
+                        content={
+                            "detail": {
+                                "code": "rate_limited",
+                                "message": "Rate limit exceeded. Please retry later.",
+                                "requestId": request_id,
+                            }
+                        },
+                        headers={"Retry-After": str(int(retry_after))},
+                    )
+                    response.headers["X-Request-ID"] = request_id
+                    return response
+
+            rejection = _validate_content_length(
+                request.headers.get("content-length"),
+                _max_content_length_for_path(path, cfg),
+            )
+            if rejection is not None:
+                rejection.headers["X-Request-ID"] = request_id
+                metrics.requests_total.labels(endpoint=path, status=str(rejection.status_code)).inc()
+                return rejection
+
+        response = await call_next(request)
+        duration_sec = time.perf_counter() - started
+        response.headers.setdefault("X-Request-ID", request_id)
+        metrics.requests_total.labels(endpoint=path, status=str(response.status_code)).inc()
+        metrics.request_duration_seconds.labels(endpoint=path).observe(duration_sec)
+        log.info(
+            "request_completed",
+            extra={
+                "requestId": request_id,
+                "method": request.method,
+                "path": path,
+                "statusCode": response.status_code,
+                "durationMs": round(duration_sec * 1000.0, 2),
+                "clientKeyId": request.state.client_key_id,
+            },
+        )
+        return response
 
     @application.get("/health", response_model=HealthResult, tags=["Monitoring"], summary="Liveness probe")
     def health():
@@ -119,39 +324,304 @@ def create_app(processor=None, *, max_upload_bytes: int | None = None, api_key: 
         "/health/ready",
         response_model=ReadinessResult,
         tags=["Monitoring"],
-        summary="Readiness probe",
+        summary="Readiness probe with model version info",
         responses={503: {"model": ReadinessResult}},
     )
     def readiness(request: Request):
-        ready = getattr(request.app.state, "processor", None) is not None
+        proc = getattr(request.app.state, "processor", None)
+        ready = proc is not None
         status = "ready" if ready else "unavailable"
-        return JSONResponse(status_code=200 if ready else 503, content={"status": status, "processor": status})
+        payload = {
+            "status": status,
+            "processor": status,
+            "modelInfo": proc.model_info if ready and hasattr(proc, "model_info") else None,
+            "livenessEnabled": bool(getattr(proc, "liveness_enabled", False)) if ready else False,
+        }
+        return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+    @application.get(
+        METRICS_PATH,
+        tags=["Monitoring"],
+        summary="Prometheus metrics exposition endpoint",
+        include_in_schema=True,
+    )
+    def prometheus_metrics():
+        body, content_type = metrics.render()
+        return Response(content=body, media_type=content_type)
 
     @application.post(
         EXTRACT_PATH,
         response_model=ProcessingResult,
         tags=["Faces"],
-        summary="Extract faces from an uploaded image",
+        summary="Extract faces, embeddings, landmarks, quality, and attributes from an image",
         dependencies=protected,
         responses={
-            400: {"description": "Invalid or empty image."},
+            400: {"description": "Invalid image or parameter."},
             401: {"description": "Missing or invalid X-API-Key."},
             413: {"description": "Upload, pixel, or face limit exceeded."},
+            429: {"description": "Rate limit exceeded."},
             500: {"description": "Image processing failed."},
+            503: {"description": "Server busy (max concurrency reached)."},
+            504: {"description": "Request timed out."},
         },
     )
-    def extract_faces(
+    async def extract_faces(
         request: Request,
         image: UploadFile = File(..., description="Image file to scan for faces (JPEG, PNG, WEBP, HEIC)."),
         requestId: str = Form(default="", max_length=128, description="Optional correlation ID."),
+        includeAnnotatedImage: bool = Form(default=True, description="Include base64 annotated source image."),
+        includeFacePhotos: bool = Form(default=True, description="Include base64 112x112 aligned face crops."),
+        includeEmbeddings: bool = Form(default=True, description="Include 512-dim ArcFace embeddings."),
+        includeLandmarks: bool = Form(default=False, description="Include 5-point facial landmarks."),
+        includeQuality: bool = Form(default=False, description="Include Face Quality Assessment (FQA) metrics."),
+        includeAttributes: bool = Form(default=False, description="Include age, gender, and pose attributes."),
+        includeLiveness: bool = Form(default=False, description="Include passive liveness score if configured."),
+        minConfidence: float = Form(default=0.0, ge=0.0, le=1.0, description="Minimum detection confidence (0..1)."),
+        minFaceSize: int = Form(default=0, ge=0, description="Minimum face bounding box side in pixels."),
+        maxFaces: int | None = Form(default=None, ge=1, description="Maximum faces to return after sorting."),
+        sortBy: Literal["default", "confidence", "area"] = Form(
+            default="default", description="Sort order for returned faces."
+        ),
     ):
-        """Detect faces and return aligned 112x112 crops, bounding boxes, an annotated image,
-        and L2-normalized 512-dimensional ArcFace embeddings.
-        """
-        correlation_id = requestId or str(uuid.uuid4())
+        correlation_id = requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
         try:
-            data = _read_upload_bytes(image, upload_limit)
-            return request.app.state.processor.process(data, correlation_id)
+            opts = ExtractOptions(
+                include_annotated_image=includeAnnotatedImage,
+                include_face_photos=includeFacePhotos,
+                include_embeddings=includeEmbeddings,
+                include_landmarks=includeLandmarks,
+                include_quality=includeQuality,
+                include_attributes=includeAttributes,
+                include_liveness=includeLiveness,
+                min_confidence=minConfidence,
+                min_face_size=minFaceSize,
+                max_faces=maxFaces,
+                sort_by=sortBy,
+            )
+            data = _read_upload_bytes(image, cfg.max_upload_bytes)
+            result = await _run_bounded(
+                request,
+                correlation_id,
+                request.app.state.processor.process,
+                data,
+                correlation_id,
+                opts,
+            )
+            metrics.faces_detected_total.labels(endpoint=EXTRACT_PATH).inc(len(result["persons"]))
+            return result
+        except HTTPException:
+            raise
+        except InvalidImage as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_image", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except ProcessingLimit as exc:
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "processing_limit", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_parameter", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except Exception as exc:
+            log.exception("Image processing failed", extra={"requestId": correlation_id})
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "code": "processing_failed",
+                    "message": "Image processing failed.",
+                    "requestId": correlation_id,
+                },
+            ) from exc
+        finally:
+            image.file.close()
+
+    @application.post(
+        BATCH_EXTRACT_PATH,
+        response_model=BatchProcessingResult,
+        tags=["Faces"],
+        summary="Batch extract faces from multiple images with partial failure isolation",
+        dependencies=protected,
+    )
+    async def extract_faces_batch(
+        request: Request,
+        images: list[UploadFile] = File(..., description="Multiple image files to process."),
+        requestId: str = Form(default="", max_length=128),
+        includeAnnotatedImage: bool = Form(default=False),
+        includeFacePhotos: bool = Form(default=True),
+        includeEmbeddings: bool = Form(default=True),
+        includeLandmarks: bool = Form(default=False),
+        includeQuality: bool = Form(default=False),
+        includeAttributes: bool = Form(default=False),
+        includeLiveness: bool = Form(default=False),
+        minConfidence: float = Form(default=0.0, ge=0.0, le=1.0),
+        minFaceSize: int = Form(default=0, ge=0),
+        maxFaces: int | None = Form(default=None, ge=1),
+        sortBy: Literal["default", "confidence", "area"] = Form(default="default"),
+    ):
+        started = time.perf_counter()
+        correlation_id = requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
+        if not images:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_batch", "message": "At least one image is required.", "requestId": correlation_id},
+            )
+        if len(images) > cfg.max_batch_size:
+            for img in images:
+                img.file.close()
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "code": "batch_limit_exceeded",
+                    "message": f"Batch size exceeds maximum of {cfg.max_batch_size} images.",
+                    "requestId": correlation_id,
+                },
+            )
+
+        opts = ExtractOptions(
+            include_annotated_image=includeAnnotatedImage,
+            include_face_photos=includeFacePhotos,
+            include_embeddings=includeEmbeddings,
+            include_landmarks=includeLandmarks,
+            include_quality=includeQuality,
+            include_attributes=includeAttributes,
+            include_liveness=includeLiveness,
+            min_confidence=minConfidence,
+            min_face_size=minFaceSize,
+            max_faces=maxFaces,
+            sort_by=sortBy,
+        )
+
+        payloads: list[tuple[int, str, bytes | None, dict | None]] = []
+        for idx, upload in enumerate(images):
+            fname = upload.filename or f"image-{idx}"
+            try:
+                raw = _read_upload_bytes(upload, cfg.max_upload_bytes)
+                payloads.append((idx, fname, raw, None))
+            except InvalidImage as exc:
+                payloads.append((idx, fname, None, {"code": "invalid_image", "message": str(exc)}))
+            except ProcessingLimit as exc:
+                payloads.append((idx, fname, None, {"code": "processing_limit", "message": str(exc)}))
+            finally:
+                upload.file.close()
+
+        def _process_batch_sync() -> list[dict]:
+            items: list[dict] = []
+            for idx, fname, raw, pre_err in payloads:
+                if pre_err is not None or raw is None:
+                    items.append(
+                        {
+                            "index": idx,
+                            "filename": fname,
+                            "status": "failed",
+                            "result": None,
+                            "error": pre_err,
+                        }
+                    )
+                    continue
+                item_req_id = f"{correlation_id}:{idx}"
+                try:
+                    res = request.app.state.processor.process(raw, item_req_id, opts)
+                    items.append(
+                        {
+                            "index": idx,
+                            "filename": fname,
+                            "status": "completed",
+                            "result": res,
+                            "error": None,
+                        }
+                    )
+                except InvalidImage as exc:
+                    items.append(
+                        {
+                            "index": idx,
+                            "filename": fname,
+                            "status": "failed",
+                            "result": None,
+                            "error": {"code": "invalid_image", "message": str(exc)},
+                        }
+                    )
+                except ProcessingLimit as exc:
+                    items.append(
+                        {
+                            "index": idx,
+                            "filename": fname,
+                            "status": "failed",
+                            "result": None,
+                            "error": {"code": "processing_limit", "message": str(exc)},
+                        }
+                    )
+                except Exception:
+                    log.exception("Batch item failed", extra={"requestId": item_req_id})
+                    items.append(
+                        {
+                            "index": idx,
+                            "filename": fname,
+                            "status": "failed",
+                            "result": None,
+                            "error": {"code": "processing_failed", "message": "Image processing failed."},
+                        }
+                    )
+            return items
+
+        items = await _run_bounded(request, correlation_id, _process_batch_sync)
+        succeeded = sum(1 for item in items if item["status"] == "completed")
+        failed = len(items) - succeeded
+        total_faces = sum(
+            len(item["result"]["persons"]) for item in items if item["result"] is not None
+        )
+        metrics.faces_detected_total.labels(endpoint=BATCH_EXTRACT_PATH).inc(total_faces)
+
+        return {
+            "requestId": correlation_id,
+            "status": "completed" if failed == 0 else ("partial" if succeeded > 0 else "failed"),
+            "total": len(items),
+            "succeeded": succeeded,
+            "failed": failed,
+            "processingTimeMs": round((time.perf_counter() - started) * 1000.0, 2),
+            "items": items,
+        }
+
+    @application.post(
+        COMPARE_PATH,
+        response_model=CompareResult,
+        tags=["Verification"],
+        summary="Compare faces between two uploaded images (1:1 / pairwise verification)",
+        dependencies=protected,
+    )
+    async def compare_faces(
+        request: Request,
+        sourceImage: UploadFile = File(..., description="Source image containing reference face(s)."),
+        targetImage: UploadFile = File(..., description="Target image to compare against source."),
+        threshold: float = Form(default=0.4, ge=-1.0, le=1.0, description="Cosine similarity threshold."),
+        minConfidence: float = Form(default=0.0, ge=0.0, le=1.0),
+        minFaceSize: int = Form(default=0, ge=0),
+        requestId: str = Form(default="", max_length=128),
+    ):
+        correlation_id = requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
+        try:
+            src_bytes = _read_upload_bytes(sourceImage, cfg.max_upload_bytes)
+            tgt_bytes = _read_upload_bytes(targetImage, cfg.max_upload_bytes)
+            result = await _run_bounded(
+                request,
+                correlation_id,
+                request.app.state.processor.compare_images,
+                src_bytes,
+                tgt_bytes,
+                correlation_id,
+                threshold=threshold,
+                min_confidence=minConfidence,
+                min_face_size=minFaceSize,
+            )
+            metrics.faces_detected_total.labels(endpoint=COMPARE_PATH).inc(
+                result["sourceFaceCount"] + result["targetFaceCount"]
+            )
+            return result
+        except HTTPException:
+            raise
         except InvalidImage as exc:
             raise HTTPException(
                 status_code=400,
@@ -163,10 +633,162 @@ def create_app(processor=None, *, max_upload_bytes: int | None = None, api_key: 
                 detail={"code": "processing_limit", "message": str(exc), "requestId": correlation_id},
             ) from exc
         except Exception as exc:
-            log.exception("Image processing failed; requestId=%s", correlation_id)
+            log.exception("Face comparison failed", extra={"requestId": correlation_id})
             raise HTTPException(
                 status_code=500,
-                detail={"code": "processing_failed", "message": "Image processing failed.", "requestId": correlation_id},
+                detail={"code": "processing_failed", "message": "Face comparison failed.", "requestId": correlation_id},
+            ) from exc
+        finally:
+            sourceImage.file.close()
+            targetImage.file.close()
+
+    @application.post(
+        COMPARE_EMBEDDINGS_PATH,
+        response_model=EmbeddingCompareResult,
+        tags=["Verification"],
+        summary="Compare a source 512-dim embedding against one or more target embeddings (1:1 or 1:N)",
+        dependencies=protected,
+    )
+    def compare_embeddings(request: Request, body: EmbeddingCompareRequest):
+        correlation_id = body.requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
+        try:
+            return ImageProcessor.compare_embeddings(
+                body.source,
+                body.targets,
+                correlation_id,
+                threshold=body.threshold,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_embedding", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+
+    @application.post(
+        REDACT_PATH,
+        response_model=RedactResult,
+        tags=["Privacy"],
+        summary="Detect and anonymize/redact faces (blur, pixelate, or solid mask)",
+        dependencies=protected,
+    )
+    async def redact_faces(
+        request: Request,
+        image: UploadFile = File(..., description="Image to redact faces from."),
+        method: Literal["blur", "pixelate", "solid"] = Form(default="blur"),
+        strength: int = Form(default=25, ge=1, le=100),
+        padding: float = Form(default=0.1, ge=0.0, le=1.0),
+        minConfidence: float = Form(default=0.0, ge=0.0, le=1.0),
+        minFaceSize: int = Form(default=0, ge=0),
+        outputFormat: Literal["jpeg", "png"] = Form(default="jpeg"),
+        responseFormat: Literal["json", "image"] = Form(
+            default="json", description="Return JSON metadata + base64 or raw image bytes."
+        ),
+        requestId: str = Form(default="", max_length=128),
+    ):
+        correlation_id = requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
+        try:
+            data = _read_upload_bytes(image, cfg.max_upload_bytes)
+            payload, raw_bytes = await _run_bounded(
+                request,
+                correlation_id,
+                request.app.state.processor.redact_faces,
+                data,
+                correlation_id,
+                method=method,
+                strength=strength,
+                padding=padding,
+                min_confidence=minConfidence,
+                min_face_size=minFaceSize,
+                output_format=outputFormat,
+            )
+            metrics.faces_detected_total.labels(endpoint=REDACT_PATH).inc(payload["redactedFaceCount"])
+            if responseFormat == "image":
+                return Response(
+                    content=raw_bytes,
+                    media_type=payload["redactedImage"]["mediaType"],
+                    headers={
+                        "X-Request-ID": correlation_id,
+                        "X-Redacted-Face-Count": str(payload["redactedFaceCount"]),
+                    },
+                )
+            return payload
+        except HTTPException:
+            raise
+        except InvalidImage as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_image", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except ProcessingLimit as exc:
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "processing_limit", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_parameter", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except Exception as exc:
+            log.exception("Face redaction failed", extra={"requestId": correlation_id})
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "processing_failed", "message": "Face redaction failed.", "requestId": correlation_id},
+            ) from exc
+        finally:
+            image.file.close()
+
+    @application.post(
+        LIVENESS_PATH,
+        response_model=LivenessCheckResult,
+        tags=["Security"],
+        summary="Run passive liveness / anti-spoofing check on detected faces",
+        dependencies=protected,
+        responses={501: {"description": "Liveness ONNX model not configured."}},
+    )
+    async def check_liveness(
+        request: Request,
+        image: UploadFile = File(..., description="Image to evaluate for passive liveness."),
+        minConfidence: float = Form(default=0.0, ge=0.0, le=1.0),
+        minFaceSize: int = Form(default=0, ge=0),
+        requestId: str = Form(default="", max_length=128),
+    ):
+        correlation_id = requestId or getattr(request.state, "request_id", str(uuid.uuid4()))
+        try:
+            data = _read_upload_bytes(image, cfg.max_upload_bytes)
+            result = await _run_bounded(
+                request,
+                correlation_id,
+                request.app.state.processor.check_liveness,
+                data,
+                correlation_id,
+                min_confidence=minConfidence,
+                min_face_size=minFaceSize,
+            )
+            metrics.faces_detected_total.labels(endpoint=LIVENESS_PATH).inc(len(result["faces"]))
+            return result
+        except HTTPException:
+            raise
+        except FeatureUnavailable as exc:
+            raise HTTPException(
+                status_code=501,
+                detail={"code": "liveness_not_configured", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except InvalidImage as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_image", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except ProcessingLimit as exc:
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "processing_limit", "message": str(exc), "requestId": correlation_id},
+            ) from exc
+        except Exception as exc:
+            log.exception("Liveness check failed", extra={"requestId": correlation_id})
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "processing_failed", "message": "Liveness check failed.", "requestId": correlation_id},
             ) from exc
         finally:
             image.file.close()
@@ -175,4 +797,3 @@ def create_app(processor=None, *, max_upload_bytes: int | None = None, api_key: 
 
 
 app = create_app()
-

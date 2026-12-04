@@ -18,9 +18,14 @@ ENV PATH="/opt/venv/bin:$PATH" \
 	PYTHONUNBUFFERED=1 \
 	PYTHONDONTWRITEBYTECODE=1 \
 	HOME=/home/app \
-	EXTRACTOR_HOST=0.0.0.0 \
-	EXTRACTOR_PORT=80 \
-	EXTRACTOR_CTX_ID=-1
+	PROCESSOR_HOST=0.0.0.0 \
+	PROCESSOR_PORT=80 \
+	PROCESSOR_CTX_ID=-1 \
+	PROCESSOR_MODEL_PACK=buffalo_l \
+	PROCESSOR_DET_SIZE=640 \
+	PROCESSOR_ENABLED_MODULES=detection,recognition \
+	PROCESSOR_MAX_CONCURRENCY=4 \
+	PROCESSOR_REQUEST_TIMEOUT_SECONDS=30
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 \
@@ -32,12 +37,11 @@ RUN apt-get update \
 
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
-COPY __init__.py app.py image_processor.py main.py schemas.py ./EazyFaceExtractor/
+COPY __init__.py app.py config.py image_processor.py liveness.py main.py observability.py quality.py schemas.py ./FaceProcessor/
 
 USER app
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
-	CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('EXTRACTOR_PORT', '80') + '/health', timeout=3)" || exit 1
+	CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + (os.getenv('EXTRACTOR_PORT') or os.getenv('PROCESSOR_PORT', '80')) + '/health', timeout=3)" || exit 1
 
-CMD ["python", "-m", "EazyFaceExtractor.main"]
-
+CMD ["python", "-m", "FaceProcessor.main"]

@@ -10,8 +10,17 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from EazyFaceExtractor.app import EXTRACT_PATH, create_app
-from EazyFaceExtractor.image_processor import EMBEDDING_DIM, MODEL_NAME, ImageProcessor
+from app import (
+    BATCH_EXTRACT_PATH,
+    COMPARE_EMBEDDINGS_PATH,
+    COMPARE_PATH,
+    EXTRACT_PATH,
+    LIVENESS_PATH,
+    METRICS_PATH,
+    REDACT_PATH,
+    create_app,
+)
+from image_processor import EMBEDDING_DIM, MODEL_NAME, ImageProcessor
 
 TEST_API_KEY = "test-extractor-key"
 
@@ -22,13 +31,28 @@ def _make_jpeg_bytes(width: int = 200, height: int = 160, color: tuple[int, int,
     return buf.getvalue()
 
 
-def _make_fake_face(bbox=(30.0, 20.0, 110.0, 120.0), det_score=0.95):
-    embedding = np.arange(1, EMBEDDING_DIM + 1, dtype=np.float32)
+def _make_fake_face(
+    bbox=(30.0, 20.0, 110.0, 120.0),
+    det_score=0.95,
+    embedding=None,
+    kps=None,
+    age=None,
+    gender=None,
+    pose=None,
+):
+    emb = (
+        np.asarray(embedding, dtype=np.float32)
+        if embedding is not None
+        else np.arange(1, EMBEDDING_DIM + 1, dtype=np.float32)
+    )
     return SimpleNamespace(
         bbox=np.array(bbox, dtype=np.float32),
         det_score=det_score,
-        kps=None,
-        embedding=embedding,
+        kps=np.array(kps, dtype=np.float32) if kps is not None else None,
+        embedding=emb,
+        age=age,
+        gender=gender,
+        pose=np.array(pose, dtype=np.float32) if pose is not None else None,
     )
 
 
@@ -41,7 +65,15 @@ class StubAnalyser:
 
 
 class ExtractFacesEndpointTests(unittest.TestCase):
-    def _build_client(self, *, faces=None, api_key=TEST_API_KEY, max_upload_bytes=None, max_pixels=40_000_000, max_faces=100):
+    def _build_client(
+        self,
+        *,
+        faces=None,
+        api_key=TEST_API_KEY,
+        max_upload_bytes=None,
+        max_pixels=40_000_000,
+        max_faces=100,
+    ):
         processor = ImageProcessor(StubAnalyser(faces), max_pixels=max_pixels, max_faces=max_faces)
         return self.enterContext(
             TestClient(create_app(processor, max_upload_bytes=max_upload_bytes, api_key=api_key))
@@ -62,6 +94,10 @@ class ExtractFacesEndpointTests(unittest.TestCase):
         self.assertEqual(body["sourceImage"], {"width": 200, "height": 160})
         self.assertEqual(body["coordinateSystem"], "pixels-top-left")
         self.assertEqual(body["detectionType"], "face")
+        self.assertEqual(body["modelInfo"]["pack"], "buffalo_l")
+        self.assertEqual(body["modelInfo"]["embeddingDim"], EMBEDDING_DIM)
+        self.assertEqual(len(body["modelInfo"]["fingerprint"]), 12)
+        self.assertGreaterEqual(body["processingTimeMs"], 0.0)
 
         annotated = Image.open(io.BytesIO(base64.b64decode(body["annotatedImage"]["base64"])))
         self.assertEqual(annotated.size, (200, 160))
@@ -81,6 +117,60 @@ class ExtractFacesEndpointTests(unittest.TestCase):
         self.assertTrue(encoding["normalized"])
         self.assertEqual(len(encoding["values"]), EMBEDDING_DIM)
         self.assertAlmostEqual(math.hypot(*encoding["values"]), 1.0, places=5)
+
+    def test_selective_outputs_and_optional_metadata(self):
+        kps = [[50, 50], [90, 50], [70, 70], [55, 95], [85, 95]]
+        face = _make_fake_face(kps=kps, age=29, gender=1, pose=[2.0, -5.0, 1.0])
+        client = self._build_client(faces=[face], api_key="")
+        response = client.post(
+            EXTRACT_PATH,
+            files={"image": ("portrait.jpg", _make_jpeg_bytes(200, 160), "image/jpeg")},
+            data={
+                "includeAnnotatedImage": "false",
+                "includeFacePhotos": "false",
+                "includeEmbeddings": "false",
+                "includeLandmarks": "true",
+                "includeQuality": "true",
+                "includeAttributes": "true",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsNone(body["annotatedImage"])
+        person = body["persons"][0]
+        self.assertIsNone(person["photo"])
+        self.assertIsNone(person["encoding"])
+        self.assertEqual(len(person["landmarks"]), 5)
+        self.assertEqual(person["landmarks"][0]["name"], "left_eye")
+        self.assertIsNotNone(person["quality"])
+        self.assertIn("overallScore", person["quality"])
+        self.assertEqual(person["attributes"]["age"], 29)
+        self.assertEqual(person["attributes"]["gender"], "male")
+        self.assertEqual(person["attributes"]["pose"]["source"], "3d_landmarks")
+
+    def test_filtering_sorting_and_max_faces(self):
+        faces = [
+            _make_fake_face(bbox=(10, 10, 30, 30), det_score=0.40),   # 20x20, low conf
+            _make_fake_face(bbox=(40, 20, 100, 80), det_score=0.80),  # 60x60, area 3600
+            _make_fake_face(bbox=(110, 20, 190, 120), det_score=0.92),  # 80x100, area 8000
+        ]
+        client = self._build_client(faces=faces, api_key="")
+        response = client.post(
+            EXTRACT_PATH,
+            files={"image": ("group.jpg", _make_jpeg_bytes(200, 160), "image/jpeg")},
+            data={
+                "minConfidence": "0.5",
+                "minFaceSize": "50",
+                "sortBy": "area",
+                "maxFaces": "1",
+                "includeAnnotatedImage": "false",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        persons = response.json()["persons"]
+        self.assertEqual(len(persons), 1)
+        self.assertEqual(persons[0]["boundingBox"]["width"], 80)
+        self.assertAlmostEqual(persons[0]["confidence"], 0.92, places=3)
 
     def test_generates_request_id_when_omitted(self):
         client = self._build_client(faces=[], api_key="")
@@ -136,17 +226,31 @@ class ExtractFacesEndpointTests(unittest.TestCase):
         )
         self.assertEqual(wrong.status_code, 401)
 
-    def test_health_and_openapi_only_expose_extract_endpoint(self):
+    def test_health_and_openapi_expose_all_commercial_endpoints(self):
         client = self._build_client(api_key=TEST_API_KEY)
         self.assertEqual(client.get("/health").json(), {"status": "ready"})
-        self.assertEqual(client.get("/health/ready").json(), {"status": "ready", "processor": "ready"})
+        ready = client.get("/health/ready").json()
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(ready["processor"], "ready")
+        self.assertEqual(ready["modelInfo"]["pack"], "buffalo_l")
+        self.assertFalse(ready["livenessEnabled"])
         self.assertEqual(client.get("/docs").status_code, 200)
         self.assertEqual(client.get("/redoc").status_code, 200)
 
         spec = client.get("/openapi.json").json()
-        self.assertEqual(set(spec["paths"].keys()), {EXTRACT_PATH, "/health", "/health/ready"})
+        expected = {
+            EXTRACT_PATH,
+            BATCH_EXTRACT_PATH,
+            COMPARE_PATH,
+            COMPARE_EMBEDDINGS_PATH,
+            REDACT_PATH,
+            LIVENESS_PATH,
+            METRICS_PATH,
+            "/health",
+            "/health/ready",
+        }
+        self.assertEqual(set(spec["paths"].keys()), expected)
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -1,12 +1,12 @@
-name: eazyface-extractor
+name: face-processor
 
 volumes:
-  eazyface_extractor_models:
+  face_processor_models:
 
 services:
-  eazyface-extractor:
-    container_name: eazyface-extractor
-    image: bitengine/eazyface-extractor:latest
+  face-processor:
+    container_name: face-processor
+    image: nextscalecomputing/face-processor:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -14,19 +14,31 @@ services:
     sysctls:
       - net.ipv4.ip_unprivileged_port_start=80
     environment:
-      FACE_EXTRACTOR_API_KEY: "${FACE_EXTRACTOR_API_KEY:-P@ssw0rd@1}"
-      EXTRACTOR_HOST: "0.0.0.0"
-      EXTRACTOR_PORT: "80"
-      EXTRACTOR_CTX_ID: "${EXTRACTOR_CTX_ID:--1}"
-      EXTRACTOR_MAX_UPLOAD_BYTES: "${EXTRACTOR_MAX_UPLOAD_BYTES:-20971520}"
-      EXTRACTOR_MAX_PIXELS: "${EXTRACTOR_MAX_PIXELS:-40000000}"
-      EXTRACTOR_MAX_FACES: "${EXTRACTOR_MAX_FACES:-100}"
+      PROCESSOR_API_KEY: "${PROCESSOR_API_KEY:-}"
+      PROCESSOR_API_KEYS: "${PROCESSOR_API_KEYS:-}"
+      PROCESSOR_HOST: "0.0.0.0"
+      PROCESSOR_PORT: "80"
+      PROCESSOR_CTX_ID: "${PROCESSOR_CTX_ID:--1}"
+      PROCESSOR_MODEL_PACK: "${PROCESSOR_MODEL_PACK:-buffalo_l}"
+      PROCESSOR_DET_SIZE: "${PROCESSOR_DET_SIZE:-640}"
+      PROCESSOR_ENABLED_MODULES: "${PROCESSOR_ENABLED_MODULES:-detection,recognition}"
+      PROCESSOR_ORT_THREADS: "${PROCESSOR_ORT_THREADS:-0}"
+      PROCESSOR_MAX_UPLOAD_BYTES: "${PROCESSOR_MAX_UPLOAD_BYTES:-20971520}"
+      PROCESSOR_MAX_PIXELS: "${PROCESSOR_MAX_PIXELS:-40000000}"
+      PROCESSOR_MAX_FACES: "${PROCESSOR_MAX_FACES:-100}"
+      PROCESSOR_MAX_BATCH_SIZE: "${PROCESSOR_MAX_BATCH_SIZE:-10}"
+      PROCESSOR_MAX_CONCURRENCY: "${PROCESSOR_MAX_CONCURRENCY:-4}"
+      PROCESSOR_REQUEST_TIMEOUT_SECONDS: "${PROCESSOR_REQUEST_TIMEOUT_SECONDS:-30}"
+      PROCESSOR_RATE_LIMIT_RPM: "${PROCESSOR_RATE_LIMIT_RPM:-0}"
+      PROCESSOR_LIVENESS_MODEL_PATH: "${PROCESSOR_LIVENESS_MODEL_PATH:-}"
+      PROCESSOR_LIVENESS_THRESHOLD: "${PROCESSOR_LIVENESS_THRESHOLD:-0.5}"
+      PROCESSOR_LOG_JSON: "${PROCESSOR_LOG_JSON:-true}"
     volumes:
-      - eazyface_extractor_models:/home/app/.insightface
+      - face_processor_models:/home/app/.insightface
     ports:
-      - "${EXTRACTOR_HOST_PORT:-8133}:80"
+      - "${PROCESSOR_HOST_PORT:-8133}:80"
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('EXTRACTOR_PORT', '80') + '/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + (os.getenv('EXTRACTOR_PORT') or os.getenv('PROCESSOR_PORT', '80')) + '/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
