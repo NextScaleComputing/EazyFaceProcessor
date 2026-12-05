@@ -3,7 +3,10 @@
 !requirements.txt
 !__init__.py
 !app.py
+!config.py
 !image_processor.py
+!liveness.py
 !main.py
+!observability.py
+!quality.py
 !schemas.py
-
