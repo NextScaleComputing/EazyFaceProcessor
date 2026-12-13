@@ -91,6 +91,8 @@ class ProcessorConfig:
     liveness_model_path: str = ""
     liveness_threshold: float = 0.5
     log_json: bool = True
+    ui_enabled: bool = True
+    ui_password: str = "P@ssw0rd@1"
 
     def __post_init__(self) -> None:
         if self.max_upload_bytes <= 0:
@@ -121,6 +123,8 @@ class ProcessorConfig:
         request_timeout_seconds: float | None = None,
         max_batch_size: int | None = None,
         rate_limit_rpm: int | None = None,
+        ui_password: str | None = None,
+        ui_enabled: bool | None = None,
     ) -> ProcessorConfig:
         resolved_upload = (
             max_upload_bytes
@@ -182,4 +186,59 @@ class ProcessorConfig:
             liveness_model_path=_env("PROCESSOR_LIVENESS_MODEL_PATH", default=""),
             liveness_threshold=float(_env("PROCESSOR_LIVENESS_THRESHOLD", default="0.5")),
             log_json=_env_bool("PROCESSOR_LOG_JSON", default=True),
+            ui_enabled=(
+                ui_enabled
+                if ui_enabled is not None
+                else _env_bool("PROCESSOR_UI_ENABLED", default=True)
+            ),
+            ui_password=(
+                ui_password
+                if ui_password is not None
+                else _env("PROCESSOR_UI_PASSWORD", "UI_PASSWORD", default="P@ssw0rd@1")
+            ),
         )
+
+    def to_safe_dict(self) -> dict:
+        """Return full configuration dictionary with secrets masked for UI display."""
+        masked_keys: dict[str, str] = {}
+        for key_id, secret in self.api_keys.items():
+            if len(secret) <= 4:
+                masked_keys[key_id] = "••••"
+            else:
+                masked_keys[key_id] = f"{secret[:2]}••••{secret[-2:]}"
+        return {
+            "server": {
+                "host": self.host,
+                "port": self.port,
+                "logJson": self.log_json,
+                "uiEnabled": self.ui_enabled,
+            },
+            "model": {
+                "ctxId": self.ctx_id,
+                "device": "CPU" if self.ctx_id < 0 else f"CUDA GPU {self.ctx_id}",
+                "modelPack": self.model_pack,
+                "detSize": self.det_size,
+                "enabledModules": list(self.enabled_modules),
+                "ortThreads": self.ort_threads,
+                "livenessModelPath": self.liveness_model_path or None,
+                "livenessThreshold": self.liveness_threshold,
+            },
+            "limits": {
+                "maxUploadBytes": self.max_upload_bytes,
+                "maxUploadMb": round(self.max_upload_bytes / (1024 * 1024), 2),
+                "maxPixels": self.max_pixels,
+                "maxMegapixels": round(self.max_pixels / 1_000_000, 2),
+                "maxFaces": self.max_faces,
+                "maxBatchSize": self.max_batch_size,
+                "maxConcurrency": self.max_concurrency,
+                "requestTimeoutSeconds": self.request_timeout_seconds,
+                "rateLimitRpm": self.rate_limit_rpm,
+            },
+            "security": {
+                "apiKeyAuthEnabled": bool(self.api_keys),
+                "apiKeyCount": len(self.api_keys),
+                "apiKeys": masked_keys,
+                "uiPasswordSet": bool(self.ui_password),
+                "uiUsingDefaultPassword": self.ui_password == "P@ssw0rd@1",
+            },
+        }

@@ -5,6 +5,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 from prometheus_client import (
@@ -108,6 +109,156 @@ class MetricsRegistry:
             labelnames=("client",),
             registry=self.registry,
         )
+        self._lock = threading.Lock()
+        self._started_at = time.time()
+        self._total_requests = 0
+        self._total_errors = 0
+        self._total_faces = 0
+        self._total_rate_limited = 0
+        self._total_duration_ms = 0.0
+        self._max_duration_ms = 0.0
+        self._inflight = 0
+        self._endpoints: dict[str, dict] = {}
+        self._recent: deque[dict] = deque(maxlen=50)
+
+    def set_inflight_delta(self, delta: int) -> None:
+        if delta > 0:
+            self.inflight_requests.inc(delta)
+        elif delta < 0:
+            self.inflight_requests.dec(-delta)
+        with self._lock:
+            self._inflight = max(0, self._inflight + delta)
+
+    def record_faces(self, endpoint: str, count: int) -> None:
+        self.faces_detected_total.labels(endpoint=endpoint).inc(count)
+        if count <= 0:
+            return
+        with self._lock:
+            self._total_faces += count
+            ep = self._endpoints.setdefault(
+                endpoint,
+                {
+                    "endpoint": endpoint,
+                    "requests": 0,
+                    "status2xx": 0,
+                    "status4xx": 0,
+                    "status5xx": 0,
+                    "facesDetected": 0,
+                    "totalDurationMs": 0.0,
+                    "maxDurationMs": 0.0,
+                },
+            )
+            ep["facesDetected"] += count
+
+    def record_rate_limited(self, client: str) -> None:
+        self.rate_limited_total.labels(client=client).inc()
+        with self._lock:
+            self._total_rate_limited += 1
+
+    def record_request(
+        self,
+        *,
+        method: str,
+        endpoint: str,
+        status_code: int,
+        duration_sec: float,
+        request_id: str,
+        client_key_id: str,
+        track_in_dashboard: bool = True,
+    ) -> None:
+        self.requests_total.labels(endpoint=endpoint, status=str(status_code)).inc()
+        self.request_duration_seconds.labels(endpoint=endpoint).observe(duration_sec)
+        if not track_in_dashboard:
+            return
+        duration_ms = round(duration_sec * 1000.0, 2)
+        with self._lock:
+            self._total_requests += 1
+            if status_code >= 400:
+                self._total_errors += 1
+            self._total_duration_ms += duration_ms
+            if duration_ms > self._max_duration_ms:
+                self._max_duration_ms = duration_ms
+            ep = self._endpoints.setdefault(
+                endpoint,
+                {
+                    "endpoint": endpoint,
+                    "requests": 0,
+                    "status2xx": 0,
+                    "status4xx": 0,
+                    "status5xx": 0,
+                    "facesDetected": 0,
+                    "totalDurationMs": 0.0,
+                    "maxDurationMs": 0.0,
+                },
+            )
+            ep["requests"] += 1
+            if 200 <= status_code < 300:
+                ep["status2xx"] += 1
+            elif 400 <= status_code < 500:
+                ep["status4xx"] += 1
+            elif status_code >= 500:
+                ep["status5xx"] += 1
+            ep["totalDurationMs"] += duration_ms
+            if duration_ms > ep["maxDurationMs"]:
+                ep["maxDurationMs"] = duration_ms
+            self._recent.appendleft(
+                {
+                    "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                    "method": method,
+                    "endpoint": endpoint,
+                    "statusCode": status_code,
+                    "durationMs": duration_ms,
+                    "clientKeyId": client_key_id,
+                    "requestId": request_id,
+                }
+            )
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            uptime_seconds = max(0.0, time.time() - self._started_at)
+            avg_ms = (
+                round(self._total_duration_ms / self._total_requests, 2)
+                if self._total_requests > 0
+                else 0.0
+            )
+            error_rate = (
+                round((self._total_errors / self._total_requests) * 100.0, 2)
+                if self._total_requests > 0
+                else 0.0
+            )
+            endpoints = []
+            for ep in sorted(self._endpoints.values(), key=lambda x: x["requests"], reverse=True):
+                ep_avg = (
+                    round(ep["totalDurationMs"] / ep["requests"], 2)
+                    if ep["requests"] > 0
+                    else 0.0
+                )
+                endpoints.append(
+                    {
+                        "endpoint": ep["endpoint"],
+                        "requests": ep["requests"],
+                        "status2xx": ep["status2xx"],
+                        "status4xx": ep["status4xx"],
+                        "status5xx": ep["status5xx"],
+                        "facesDetected": ep["facesDetected"],
+                        "avgDurationMs": ep_avg,
+                        "maxDurationMs": round(ep["maxDurationMs"], 2),
+                    }
+                )
+            return {
+                "uptimeSeconds": round(uptime_seconds, 1),
+                "startedAt": datetime.fromtimestamp(self._started_at, tz=timezone.utc).isoformat(),
+                "totalRequests": self._total_requests,
+                "totalErrors": self._total_errors,
+                "errorRatePercent": error_rate,
+                "totalFacesDetected": self._total_faces,
+                "inflightRequests": self._inflight,
+                "rateLimitedTotal": self._total_rate_limited,
+                "avgDurationMs": avg_ms,
+                "maxDurationMs": round(self._max_duration_ms, 2),
+                "endpoints": endpoints,
+                "recentRequests": list(self._recent),
+            }
 
     def render(self) -> tuple[bytes, str]:
         return generate_latest(self.registry), CONTENT_TYPE_LATEST

@@ -37,7 +37,7 @@ RUN apt-get update \
 
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
-COPY __init__.py app.py config.py image_processor.py liveness.py main.py observability.py quality.py schemas.py ./FaceProcessor/
+COPY __init__.py app.py config.py image_processor.py liveness.py main.py observability.py quality.py schemas.py ui.py ./FaceProcessor/
 
 USER app
 EXPOSE 80

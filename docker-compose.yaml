@@ -33,6 +33,8 @@ services:
       PROCESSOR_LIVENESS_MODEL_PATH: "${PROCESSOR_LIVENESS_MODEL_PATH:-}"
       PROCESSOR_LIVENESS_THRESHOLD: "${PROCESSOR_LIVENESS_THRESHOLD:-0.5}"
       PROCESSOR_LOG_JSON: "${PROCESSOR_LOG_JSON:-true}"
+      PROCESSOR_UI_ENABLED: "${PROCESSOR_UI_ENABLED:-true}"
+      PROCESSOR_UI_PASSWORD: "${PROCESSOR_UI_PASSWORD:-P@ssw0rd@1}"
     volumes:
       - face_processor_models:/home/app/.insightface
     ports:

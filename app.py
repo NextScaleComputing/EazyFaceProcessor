@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
+import platform
 import threading
 import time
 import uuid
@@ -11,8 +13,9 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import APIKeyHeader
+from pydantic import BaseModel
 
 try:
     from .config import ProcessorConfig
@@ -35,6 +38,13 @@ try:
         ReadinessResult,
         RedactResult,
     )
+    from .ui import (
+        UI_SESSION_COOKIE,
+        UI_SESSION_TTL_SECONDS,
+        create_session_token,
+        render_ui_html,
+        verify_session_token,
+    )
 except ImportError:
     from config import ProcessorConfig
     from image_processor import (
@@ -56,6 +66,13 @@ except ImportError:
         ReadinessResult,
         RedactResult,
     )
+    from ui import (
+        UI_SESSION_COOKIE,
+        UI_SESSION_TTL_SECONDS,
+        create_session_token,
+        render_ui_html,
+        verify_session_token,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +86,10 @@ METRICS_PATH = "/metrics"
 
 _PROTECTED_PREFIX = "/api/v1/"
 _MULTIPART_OVERHEAD_BYTES = 65_536
+
+
+class _UiLoginRequest(BaseModel):
+    password: str
 
 
 def _load_default_processor(cfg: ProcessorConfig) -> ImageProcessor:
@@ -159,6 +180,8 @@ def create_app(
     request_timeout_seconds: float | None = None,
     max_batch_size: int | None = None,
     rate_limit_rpm: int | None = None,
+    ui_password: str | None = None,
+    ui_enabled: bool | None = None,
 ) -> FastAPI:
     cfg = (
         config
@@ -171,6 +194,8 @@ def create_app(
             request_timeout_seconds=request_timeout_seconds,
             max_batch_size=max_batch_size,
             rate_limit_rpm=rate_limit_rpm,
+            ui_password=ui_password,
+            ui_enabled=ui_enabled,
         )
     )
     configure_logging(json_enabled=cfg.log_json)
@@ -195,7 +220,7 @@ def create_app(
             application.state.processor = None
 
     application = FastAPI(
-        title="FaceProcessor",
+        title="EazyFaceProcessor",
         version="2.0.0",
         lifespan=lifespan,
         description=(
@@ -225,7 +250,7 @@ def create_app(
                 },
                 headers={"Retry-After": "1"},
             )
-        metrics.inflight_requests.inc()
+        metrics.set_inflight_delta(1)
         loop = asyncio.get_running_loop()
         try:
             return await asyncio.wait_for(
@@ -242,7 +267,7 @@ def create_app(
                 },
             ) from exc
         finally:
-            metrics.inflight_requests.dec()
+            metrics.set_inflight_delta(-1)
             gate.release()
 
     @application.middleware("http")
@@ -256,12 +281,23 @@ def create_app(
         if path.startswith(_PROTECTED_PREFIX):
             if cfg.api_keys:
                 matched_id = _match_api_key(request.headers.get("X-API-Key", ""), cfg.api_keys)
+                if matched_id is None and cfg.ui_enabled and verify_session_token(
+                    request.cookies.get(UI_SESSION_COOKIE), cfg.ui_password
+                ):
+                    matched_id = "ui-admin"
                 if matched_id is None:
                     response = JSONResponse(
                         status_code=401, content={"detail": "Invalid API key."}
                     )
                     response.headers["X-Request-ID"] = request_id
-                    metrics.requests_total.labels(endpoint=path, status="401").inc()
+                    metrics.record_request(
+                        method=request.method,
+                        endpoint=path,
+                        status_code=401,
+                        duration_sec=time.perf_counter() - started,
+                        request_id=request_id,
+                        client_key_id="anonymous",
+                    )
                     return response
                 request.state.client_key_id = matched_id
 
@@ -273,8 +309,15 @@ def create_app(
                 )
                 allowed, retry_after = rate_limiter.allow(client_bucket)
                 if not allowed:
-                    metrics.rate_limited_total.labels(client=client_bucket).inc()
-                    metrics.requests_total.labels(endpoint=path, status="429").inc()
+                    metrics.record_rate_limited(client_bucket)
+                    metrics.record_request(
+                        method=request.method,
+                        endpoint=path,
+                        status_code=429,
+                        duration_sec=time.perf_counter() - started,
+                        request_id=request_id,
+                        client_key_id=request.state.client_key_id,
+                    )
                     response = JSONResponse(
                         status_code=429,
                         content={
@@ -295,14 +338,28 @@ def create_app(
             )
             if rejection is not None:
                 rejection.headers["X-Request-ID"] = request_id
-                metrics.requests_total.labels(endpoint=path, status=str(rejection.status_code)).inc()
+                metrics.record_request(
+                    method=request.method,
+                    endpoint=path,
+                    status_code=rejection.status_code,
+                    duration_sec=time.perf_counter() - started,
+                    request_id=request_id,
+                    client_key_id=request.state.client_key_id,
+                )
                 return rejection
 
         response = await call_next(request)
         duration_sec = time.perf_counter() - started
         response.headers.setdefault("X-Request-ID", request_id)
-        metrics.requests_total.labels(endpoint=path, status=str(response.status_code)).inc()
-        metrics.request_duration_seconds.labels(endpoint=path).observe(duration_sec)
+        metrics.record_request(
+            method=request.method,
+            endpoint=path,
+            status_code=response.status_code,
+            duration_sec=duration_sec,
+            request_id=request_id,
+            client_key_id=request.state.client_key_id,
+            track_in_dashboard=not path.startswith("/ui/api/"),
+        )
         log.info(
             "request_completed",
             extra={
@@ -407,7 +464,7 @@ def create_app(
                 correlation_id,
                 opts,
             )
-            metrics.faces_detected_total.labels(endpoint=EXTRACT_PATH).inc(len(result["persons"]))
+            metrics.record_faces(EXTRACT_PATH, len(result["persons"]))
             return result
         except HTTPException:
             raise
@@ -573,7 +630,7 @@ def create_app(
         total_faces = sum(
             len(item["result"]["persons"]) for item in items if item["result"] is not None
         )
-        metrics.faces_detected_total.labels(endpoint=BATCH_EXTRACT_PATH).inc(total_faces)
+        metrics.record_faces(BATCH_EXTRACT_PATH, total_faces)
 
         return {
             "requestId": correlation_id,
@@ -616,8 +673,9 @@ def create_app(
                 min_confidence=minConfidence,
                 min_face_size=minFaceSize,
             )
-            metrics.faces_detected_total.labels(endpoint=COMPARE_PATH).inc(
-                result["sourceFaceCount"] + result["targetFaceCount"]
+            metrics.record_faces(
+                COMPARE_PATH,
+                result["sourceFaceCount"] + result["targetFaceCount"],
             )
             return result
         except HTTPException:
@@ -701,7 +759,7 @@ def create_app(
                 min_face_size=minFaceSize,
                 output_format=outputFormat,
             )
-            metrics.faces_detected_total.labels(endpoint=REDACT_PATH).inc(payload["redactedFaceCount"])
+            metrics.record_faces(REDACT_PATH, payload["redactedFaceCount"])
             if responseFormat == "image":
                 return Response(
                     content=raw_bytes,
@@ -765,7 +823,7 @@ def create_app(
                 min_confidence=minConfidence,
                 min_face_size=minFaceSize,
             )
-            metrics.faces_detected_total.labels(endpoint=LIVENESS_PATH).inc(len(result["faces"]))
+            metrics.record_faces(LIVENESS_PATH, len(result["faces"]))
             return result
         except HTTPException:
             raise
@@ -792,6 +850,64 @@ def create_app(
             ) from exc
         finally:
             image.file.close()
+
+    if cfg.ui_enabled:
+        def _is_ui_authenticated(request: Request) -> bool:
+            return verify_session_token(request.cookies.get(UI_SESSION_COOKIE), cfg.ui_password)
+
+        @application.get("/", response_class=HTMLResponse, include_in_schema=False)
+        @application.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+        def ui_index():
+            return HTMLResponse(content=render_ui_html())
+
+        @application.get("/ui/api/session", include_in_schema=False)
+        def ui_session(request: Request):
+            return {"authenticated": _is_ui_authenticated(request)}
+
+        @application.post("/ui/api/login", include_in_schema=False)
+        def ui_login(body: _UiLoginRequest):
+            if not cfg.ui_password or not hmac.compare_digest(
+                body.password.encode("utf-8"), cfg.ui_password.encode("utf-8")
+            ):
+                raise HTTPException(status_code=401, detail="Invalid password.")
+            token = create_session_token(cfg.ui_password)
+            response = JSONResponse({"authenticated": True})
+            response.set_cookie(
+                key=UI_SESSION_COOKIE,
+                value=token,
+                max_age=UI_SESSION_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
+            return response
+
+        @application.post("/ui/api/logout", include_in_schema=False)
+        def ui_logout():
+            response = JSONResponse({"authenticated": False})
+            response.delete_cookie(key=UI_SESSION_COOKIE, path="/")
+            return response
+
+        @application.get("/ui/api/overview", include_in_schema=False)
+        def ui_overview(request: Request):
+            if not _is_ui_authenticated(request):
+                raise HTTPException(status_code=401, detail="Authentication required.")
+            proc = getattr(request.app.state, "processor", None)
+            ready = proc is not None
+            return {
+                "status": "ready" if ready else "unavailable",
+                "livenessEnabled": bool(getattr(proc, "liveness_enabled", False)) if ready else False,
+                "modelInfo": proc.model_info if ready and hasattr(proc, "model_info") else None,
+                "config": cfg.to_safe_dict(),
+                "statistics": metrics.snapshot(),
+                "system": {
+                    "service": application.title,
+                    "version": application.version,
+                    "pid": os.getpid(),
+                    "pythonVersion": platform.python_version(),
+                    "platform": platform.system(),
+                },
+            }
 
     return application
 

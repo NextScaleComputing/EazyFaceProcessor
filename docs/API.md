@@ -1,17 +1,18 @@
-# FaceProcessor API Documentation
+# EazyFaceProcessor API Documentation
 
 Base URL (local default): `http://127.0.0.1:8000`
 
-Interactive OpenAPI documentation:
-- Swagger UI: `GET /docs`
-- ReDoc: `GET /redoc`
-- OpenAPI Schema: `GET /openapi.json`
+Interactive interfaces:
+- **Web Console UI:** `GET /` (or `GET /ui`) — see [Web Console UI Guide](./WEB_UI.md)
+- **Swagger UI:** `GET /docs`
+- **ReDoc:** `GET /redoc`
+- **OpenAPI Schema:** `GET /openapi.json`
 
 ---
 
 ## Authentication, Correlation & Rate Limiting
 
-- **API Key (`X-API-Key`):** When `PROCESSOR_API_KEYS` (comma-separated `label:secret` pairs) or `PROCESSOR_API_KEY` / `FACE_EXTRACTOR_API_KEY` is configured, all `/api/v1/*` routes require `X-API-Key`.
+- **API Key (`X-API-Key`):** When `PROCESSOR_API_KEYS` (comma-separated `label:secret` pairs) or `PROCESSOR_API_KEY` / `FACE_EXTRACTOR_API_KEY` is configured, all `/api/v1/*` routes require `X-API-Key` (or a valid `eazyface_session` cookie from the Web Console UI).
 - **Correlation ID (`X-Request-ID`):** Supplied `X-Request-ID` headers are echoed back on every response; otherwise a UUID v4 is generated.
 - **Rate Limiting:** When `PROCESSOR_RATE_LIMIT_RPM > 0`, per-key (or per-client) token bucket limiting returns `429 Too Many Requests` with a `Retry-After` header.
 - **Backpressure & Timeouts:** Requests exceeding `PROCESSOR_MAX_CONCURRENCY` receive `503 Service Unavailable` (`code: "server_busy"`). Requests exceeding `PROCESSOR_REQUEST_TIMEOUT_SECONDS` receive `504 Gateway Timeout` (`code: "request_timeout"`).
@@ -115,3 +116,36 @@ Evaluates detected faces against a configured ONNX PAD model (`PROCESSOR_LIVENES
 - `GET /health` — Lightweight liveness probe (`{"status": "ready"}`).
 - `GET /health/ready` — Readiness probe returning `modelInfo` and `livenessEnabled` (`503` if model is not loaded).
 - `GET /metrics` — Prometheus metrics (`face_processor_requests_total`, `face_processor_request_duration_seconds`, `face_processor_faces_detected_total`, `face_processor_inflight_requests`, `face_processor_rate_limited_total`).
+
+---
+
+## Quick `curl` Examples
+
+### Extract faces with FQA and landmarks
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/image/faces/extract \
+  -H "X-API-Key: your-secret-key" \
+  -F "image=@photo.jpg" \
+  -F "includeQuality=true" \
+  -F "includeLandmarks=true"
+```
+
+### Compare two face images (1:1)
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/image/faces/compare \
+  -H "X-API-Key: your-secret-key" \
+  -F "sourceImage=@id_card.jpg" \
+  -F "targetImage=@selfie.jpg" \
+  -F "threshold=0.4"
+```
+
+### Redact faces and save raw JPEG
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/image/faces/redact \
+  -H "X-API-Key: your-secret-key" \
+  -F "image=@group.jpg" \
+  -F "method=blur" \
+  -F "strength=35" \
+  -F "responseFormat=image" \
+  --output redacted.jpg
+```
