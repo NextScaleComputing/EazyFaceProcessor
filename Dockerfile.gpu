@@ -1,0 +1,22 @@
+ARG BASE_IMAGE=bitengine/face-processor:latest
+FROM ${BASE_IMAGE}
+
+ENV PROCESSOR_CTX_ID=0
+
+USER root
+
+RUN pip uninstall -y onnxruntime && \
+    pip install --no-cache-dir \
+        onnxruntime-gpu \
+        nvidia-cuda-runtime \
+        nvidia-cublas \
+        nvidia-cudnn-cu13 \
+        nvidia-cufft \
+        nvidia-curand \
+        nvidia-nvjitlink && \
+    find /opt/venv/lib -type d -path "*/nvidia/*/lib" > /etc/ld.so.conf.d/nvidia-pip.conf && \
+    ldconfig && \
+    CUDA_SO=$(find /opt/venv -name "libonnxruntime_providers_cuda.so" | head -n 1) && \
+    ldd "$CUDA_SO"
+
+USER app

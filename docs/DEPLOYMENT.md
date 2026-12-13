@@ -20,11 +20,14 @@ The InsightFace model pack (`buffalo_l`) is cached in the named Docker volume `f
 
 ## 2. Multi-Worker & NVIDIA GPU Deployment
 
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) CUDA images are published as `bitengine/face-processor:gpu` (built from [Dockerfile.gpu](../Dockerfile.gpu) with `onnxruntime-gpu` + CUDA 13 runtime libraries and `PROCESSOR_CTX_ID=0`).
+
 For high-throughput GPU deployments:
-- Set `PROCESSOR_CTX_ID=0` (or the target GPU index) and install `onnxruntime-gpu` in your GPU image.
+- Use `image: bitengine/face-processor:gpu` with `PROCESSOR_CTX_ID=0`.
 - Launch Uvicorn with multiple worker processes:
 
 ```yaml
+image: bitengine/face-processor:gpu
 command: ["uvicorn", "FaceProcessor.app:app", "--host", "0.0.0.0", "--port", "80", "--workers", "6", "--no-access-log"]
 deploy:
   resources:
